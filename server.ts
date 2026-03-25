@@ -64,7 +64,7 @@ process.on('unhandledRejection', err => {
   process.stderr.write(`telegram channel: unhandled rejection: ${err}\n`)
 })
 process.on('uncaughtException', err => {
-  process.stderr.write(`telegram channel: uncaught exception: ${err}\n`)
+  process.stderr.write(`telegram channel: uncaught exception: ${err instanceof Error ? err.stack ?? err.message : err}\n`)
 })
 
 // Permission-reply spec from anthropics/claude-cli-internal
@@ -386,6 +386,8 @@ const mcp = new Server(
 )
 
 // Stores full permission details for "See more" expansion keyed by request_id.
+// Capped to prevent unbounded growth from ignored permission prompts.
+const PENDING_PERMISSIONS_MAX = 200
 const pendingPermissions = new Map<string, { tool_name: string; description: string; input_preview: string }>()
 
 // Receive permission_request from CC → format → send to all allowlisted DMs.
@@ -404,6 +406,11 @@ mcp.setNotificationHandler(
   }),
   async ({ params }) => {
     const { request_id, tool_name, description, input_preview } = params
+    // Evict oldest entries when the map exceeds the cap.
+    if (pendingPermissions.size >= PENDING_PERMISSIONS_MAX) {
+      const oldest = pendingPermissions.keys().next().value!
+      pendingPermissions.delete(oldest)
+    }
     pendingPermissions.set(request_id, { tool_name, description, input_preview })
     const access = loadAccess()
     const text = `🔐 Permission: ${tool_name}`
@@ -698,7 +705,7 @@ bot.command('status', async ctx => {
 // Security mirrors the text-reply path: allowFrom must contain the sender.
 bot.on('callback_query:data', async ctx => {
   const data = ctx.callbackQuery.data
-  const m = /^perm:(allow|deny|more):([a-km-z]{5})$/.exec(data)
+  const m = /^perm:(allow|deny|more):([a-km-z]+)$/.exec(data)
   if (!m) {
     await ctx.answerCallbackQuery().catch(() => {})
     return
@@ -820,6 +827,10 @@ bot.on('message:photo', async ctx => {
       if (!file.file_path) return undefined
       const url = `https://api.telegram.org/file/bot${TOKEN}/${file.file_path}`
       const res = await fetch(url)
+      if (!res.ok) {
+        process.stderr.write(`telegram channel: photo download failed HTTP ${res.status}\n`)
+        return undefined
+      }
       const buf = Buffer.from(await res.arrayBuffer())
       const ext = file.file_path.split('.').pop() ?? 'jpg'
       const path = join(INBOX_DIR, `${Date.now()}-${best.file_unique_id}.${ext}`)
@@ -917,7 +928,7 @@ type AttachmentMeta = {
 // notification — delimiter chars would let the uploader break out of the tag
 // or forge a second meta entry.
 function safeName(s: string | undefined): string | undefined {
-  return s?.replace(/[<>\[\]\r\n;]/g, '_')
+  return s?.replace(/[<>\[\]\r\n;"'&=]/g, '_')
 }
 
 async function handleInbound(
